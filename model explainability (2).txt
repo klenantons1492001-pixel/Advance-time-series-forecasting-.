@@ -1,0 +1,187 @@
+"""
+Advanced Multivariate Time Series Forecasting
+with Deep Learning and Model Explainability
+"""
+
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense
+from tensorflow.keras.optimizers import Adam
+
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+import shap
+
+
+# --------------------------------------------------
+# 1. Synthetic Dataset Generation
+# --------------------------------------------------
+def generate_synthetic_data(
+    n_samples: int = 5000,
+    seed: int = 42
+) -> pd.DataFrame:
+    """
+    Generate a synthetic multivariate time series dataset
+    simulating resource utilization metrics.
+
+    Features:
+    - server_load
+    - latency
+    - cpu_usage
+    - memory_usage
+    - network_io
+    """
+    np.random.seed(seed)
+    time = np.arange(n_samples)
+
+    daily = np.sin(2 * np.pi * time / 24)
+    weekly = np.sin(2 * np.pi * time / (24 * 7))
+    trend = 0.0005 * time
+
+    server_load = 50 + 10 * daily + 5 * weekly + trend + np.random.normal(0, 2, n_samples)
+    latency = 100 + 0.7 * server_load + np.random.normal(0, 3, n_samples)
+    cpu_usage = 30 + 0.9 * server_load + np.random.normal(0, 4, n_samples)
+    memory_usage = 40 + 0.5 * cpu_usage + np.random.normal(0, 3, n_samples)
+    network_io = 20 + 0.4 * server_load + np.random.normal(0, 2, n_samples)
+
+    return pd.DataFrame(
+        {
+            "server_load": server_load,
+            "latency": latency,
+            "cpu_usage": cpu_usage,
+            "memory_usage": memory_usage,
+            "network_io": network_io,
+        }
+    )
+
+
+# --------------------------------------------------
+# 2. Data Preparation
+# --------------------------------------------------
+def prepare_sequences(
+    data: pd.DataFrame,
+    lookback: int = 24
+) -> Tuple[np.ndarray, np.ndarray, MinMaxScaler]:
+    """
+    Scale data and convert to supervised learning sequences.
+    """
+    scaler = MinMaxScaler()
+    scaled = scaler.fit_transform(data)
+
+    X, y = [], []
+    for i in range(len(scaled) - lookback):
+        X.append(scaled[i:i + lookback])
+        y.append(scaled[i + lookback, 0])  # server_load target
+
+    return np.array(X), np.array(y), scaler
+
+
+# --------------------------------------------------
+# 3. Deep Learning Model
+# --------------------------------------------------
+def build_lstm_model(input_shape: Tuple[int, int]) -> Sequential:
+    """
+    Build and compile an LSTM model.
+    """
+    model = Sequential(
+        [
+            LSTM(64, return_sequences=True, input_shape=input_shape),
+            LSTM(32),
+            Dense(1),
+        ]
+    )
+
+    model.compile(
+        optimizer=Adam(learning_rate=0.001),
+        loss="mse",
+    )
+    return model
+
+
+# --------------------------------------------------
+# 4. Baseline Model (SARIMAX)
+# --------------------------------------------------
+def train_sarimax(series: pd.Series):
+    """
+    Train SARIMAX baseline model.
+    """
+    model = SARIMAX(
+        series,
+        order=(1, 1, 1),
+        seasonal_order=(1, 1, 1, 24),
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+    )
+    return model.fit(disp=False)
+
+
+# --------------------------------------------------
+# 5. Evaluation
+# --------------------------------------------------
+def evaluate(y_true, y_pred, label: str):
+    """
+    Print RMSE and MAE.
+    """
+    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+    mae = mean_absolute_error(y_true, y_pred)
+
+    print(f"{label} RMSE: {rmse:.4f}")
+    print(f"{label} MAE : {mae:.4f}")
+    print("-" * 40)
+
+
+# --------------------------------------------------
+# 6. Main Execution
+# --------------------------------------------------
+def main():
+    """Main pipeline execution."""
+    data = generate_synthetic_data()
+
+    X, y, _ = prepare_sequences(data)
+    split = int(0.8 * len(X))
+
+    X_train, X_test = X[:split], X[split:]
+    y_train, y_test = y[:split], y[split:]
+
+    # ---- Deep Learning Model ----
+    lstm_model = build_lstm_model(X_train.shape[1:])
+    lstm_model.fit(
+        X_train,
+        y_train,
+        epochs=15,
+        batch_size=64,
+        validation_split=0.2,
+        verbose=1,
+    )
+
+    lstm_preds = lstm_model.predict(X_test).flatten()
+    evaluate(y_test, lstm_preds, "LSTM")
+
+    # ---- SARIMAX Baseline ----
+    sarimax_model = train_sarimax(data["server_load"])
+    sarimax_forecast = sarimax_model.forecast(steps=len(y_test))
+    evaluate(
+        data["server_load"].iloc[-len(y_test):],
+        sarimax_forecast,
+        "SARIMAX",
+    )
+
+    # ---- Explainability (SHAP) ----
+    background = X_train[:100]
+    explainer = shap.DeepExplainer(lstm_model, background)
+    shap_values = explainer.shap_values(X_test[:50])
+
+    shap.summary_plot(
+        shap_values[0],
+        X_test[:50],
+        feature_names=list(data.columns),
+    )
+
+
+if __name__ == "__main__":
+    main()
